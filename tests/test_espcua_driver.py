@@ -21,6 +21,8 @@ if REPO_ROOT not in sys.path:
 from espcua import cli
 from espcua.adapter import ESPCUADriver
 from espcua.client import ESPCUAClient, ESPCUAClientError
+from espcua.config import load_repo_config, write_repo_config
+from espcua.mcp_server import ESPCUAMCPServer
 from espcua.keymap import (
     KEYBOARD_MOD_LALT,
     KEYBOARD_MOD_LCTRL,
@@ -337,6 +339,115 @@ class TestCLILogsAndRepoPortability(MockServerTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("run-steps", proc.stdout)
         self.assertIn("update", proc.stdout)
+        self.assertIn("config", proc.stdout)
+
+        mcp_launcher = os.path.join(skill_dir, "scripts", "espcua-mcp")
+        proc_mcp = subprocess.run([sys.executable, mcp_launcher, "--help"], capture_output=True, text=True, check=False)
+        self.assertEqual(proc_mcp.returncode, 0, proc_mcp.stderr)
+        self.assertIn("espcua-mcp", proc_mcp.stdout)
+
+    def test_repo_config_and_mcp_server_smoke(self):
+        import base64
+
+        with tempfile.TemporaryDirectory() as repo:
+            os.makedirs(os.path.join(repo, ".git"), exist_ok=True)
+            write_repo_config(repo, host="127.0.0.1", allow_power_control=False)
+            cfg = load_repo_config(start_dir=repo, environ={})
+            self.assertEqual(cfg["host"], "127.0.0.1")
+            self.assertIs(cfg["allow_power_control"], False)
+
+            drv = ESPCUADriver.from_repo_config(cwd=repo)
+            srv = ESPCUAMCPServer(drv)
+            r_init = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+            )
+            self.assertEqual(r_init["result"]["serverInfo"]["name"], "espcua-mcp")
+            r_shot = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "espcua_screenshot", "arguments": {}}}
+            )
+            self.assertFalse(r_shot["result"]["isError"])
+            self.assertEqual(base64.b64decode(r_shot["result"]["content"][1]["data"]), MOCK_JPEG)
+
+            r_pwr = srv.handle_message(
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "espcua_power", "arguments": {"action": "off"}}}
+            )
+            self.assertTrue(r_pwr["result"]["isError"])
+
+    def test_multi_harness_project_install_text_only_mode_and_agent_guide(self):
+        guide = os.path.join(REPO_ROOT, "AGENT_INSTALL.md")
+        self.assertTrue(os.path.isfile(guide))
+        with open(guide, "r", encoding="utf-8") as f:
+            guide_txt = f.read()
+        self.assertIn("--project", guide_txt)
+        self.assertIn("--no-inline-image", guide_txt)
+        self.assertNotIn("/Users/", guide_txt)
+
+        installer = os.path.join(REPO_ROOT, "install.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "home")
+            target_repo = os.path.join(tmp, "target-repo")
+            os.makedirs(fake_home, exist_ok=True)
+            os.makedirs(os.path.join(target_repo, ".git"), exist_ok=True)
+            os.makedirs(os.path.join(target_repo, ".codex"), exist_ok=True)
+            with open(os.path.join(target_repo, ".gitignore"), "w", encoding="utf-8") as f:
+                f.write("build/\n")
+            with open(os.path.join(target_repo, ".codex", "config.toml"), "w", encoding="utf-8") as f:
+                f.write('model = "o4-mini"\n\n[mcp_servers.keep_me]\ncommand = "echo"\nargs = ["ok"]\n')
+
+            env = dict(os.environ)
+            env["HOME"] = fake_home
+            env["USERPROFILE"] = fake_home
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    installer,
+                    "--project",
+                    target_repo,
+                    "--mcp",
+                    "--harnesses",
+                    "all",
+                    "--host",
+                    "127.0.0.1",
+                    "--no-inline-image",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            for forbidden in (".local", ".gemini", ".claude", ".codex", ".dsh", ".agents"):
+                self.assertFalse(os.path.exists(os.path.join(fake_home, forbidden)))
+
+            self.assertTrue(os.path.isfile(os.path.join(target_repo, ".agents", "plugins", "espcua-driver", "mcp_config.json")))
+            self.assertTrue(os.path.isfile(os.path.join(target_repo, ".claude", "skills", "espcua-driver", "SKILL.md")))
+            self.assertTrue(os.path.isfile(os.path.join(target_repo, ".dsh", "skills", "espcua-driver", "SKILL.md")))
+            self.assertTrue(os.path.isfile(os.path.join(target_repo, ".dsh", "mcp.json")))
+            self.assertTrue(os.path.isfile(os.path.join(target_repo, ".cursor", "mcp.json")))
+
+            drv = ESPCUADriver.from_repo_config(cwd=target_repo)
+            srv = ESPCUAMCPServer(drv)
+            self.assertFalse(srv.default_include_image)
+            r_shot = srv.handle_message({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "espcua_screenshot"}})
+            self.assertEqual(len(r_shot["result"]["content"]), 1)
+            saved_jpg = json.loads(r_shot["result"]["content"][0]["text"])["screenshot_out_file"]
+            self.assertTrue(saved_jpg and os.path.isfile(saved_jpg))
+            os.remove(saved_jpg)
+
+            res_un = subprocess.run(
+                [sys.executable, installer, "--project", target_repo, "--mcp", "--harnesses", "all", "--uninstall", "--remove-local-config"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(res_un.returncode, 0, res_un.stderr + res_un.stdout)
+            self.assertFalse(os.path.exists(os.path.join(target_repo, ".agents", "skills", "espcua-driver")))
+            self.assertFalse(os.path.exists(os.path.join(target_repo, ".espcua.local.json")))
+            with open(os.path.join(target_repo, ".codex", "config.toml"), "r", encoding="utf-8") as f:
+                toml_after = f.read()
+            self.assertIn("[mcp_servers.keep_me]", toml_after)
+            self.assertNotIn("[mcp_servers.espcua]", toml_after)
 
 
 if __name__ == "__main__":
